@@ -47,7 +47,14 @@ export function settingToSchemaItem(setting: RenderableSetting): SchemaItem {
 	};
 }
 
-const VALID_WIDGETS = new Set<string>(['toggle', 'option', 'multiple_button', 'button', 'info']);
+const VALID_WIDGETS = new Set<string>([
+	'toggle',
+	'option',
+	'multiple_button',
+	'button',
+	'info',
+	'text'
+]);
 
 function isValidWidget(widget: string): boolean {
 	return VALID_WIDGETS.has(widget);

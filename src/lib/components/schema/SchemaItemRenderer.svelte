@@ -19,6 +19,7 @@
 	import ForceOffroadModal from '$lib/components/ForceOffroadModal.svelte';
 	import InfoDetailsModal from '$lib/components/InfoDetailsModal.svelte';
 	import { Info, Loader2 } from 'lucide-svelte';
+	import { isSecretSet, isValidMapboxToken } from '$lib/utils/secret';
 	import SelectDropdown from '$lib/components/SelectDropdown.svelte';
 	import Tooltip from '$lib/components/Tooltip.svelte';
 	import { toast } from 'svelte-sonner';
@@ -178,6 +179,38 @@
 	let isLoading = $derived(loadingValues && currentValue === undefined);
 	let isFloat = $derived(item.step !== undefined && item.step < 1);
 	let isOn = $derived(displayValue === true || displayValue === 1 || displayValue === '1');
+	let isDeviceOnline = $derived(deviceState.onlineStatuses[deviceId] === 'online');
+
+	// Text input state. Secret text values are write-only: the device returns a
+	// set marker instead of the value, so the input starts empty and the raw
+	// token only lives in this component until it is pushed.
+	let isSecret = $derived(item.widget === 'text' && !!item.secret);
+	let isMapboxToken = $derived(isSecret && item.key === 'NavMapboxToken');
+	let isSecretConfigured = $derived(isSecret && isSecretSet(currentValue));
+	let textInput = $state('');
+	let textFocused = $state(false);
+	let textError = $state('');
+	let textPlaceholder = $derived(
+		item.placeholder ??
+			(isSecret
+				? isSecretConfigured
+					? 'Enter a new token to replace'
+					: 'Enter token'
+				: '')
+	);
+	let textSaveDisabled = $derived(
+		!enabled ||
+			!isDeviceOnline ||
+			isPushing ||
+			(isSecret
+				? textInput.trim().length === 0
+				: textInput.trim() === String(currentValue ?? ''))
+	);
+	$effect(() => {
+		if (!isSecret && !textFocused && typeof currentValue === 'string') {
+			textInput = currentValue;
+		}
+	});
 
 	let resolvedUnit = $derived.by(() => {
 		if (!item.unit) return undefined;
@@ -200,7 +233,6 @@
 	let pendingChange = $derived(pendingChanges.getForKey(deviceId, item.key));
 	let isQueued = $derived(pendingChange?.status === 'pending');
 	let isBlocked = $derived(pendingChange?.status === 'blocked_onroad');
-	let isDeviceOnline = $derived(deviceState.onlineStatuses[deviceId] === 'online');
 
 	function handleRevert() {
 		const values = deviceState.deviceValues[deviceId];
@@ -229,6 +261,29 @@
 		if (item.widget === 'option') return 'Int';
 		if (item.widget === 'multiple_button') return 'Int';
 		return 'String';
+	}
+
+	function submitText(clear = false) {
+		if (!enabled || !isDeviceOnline || isPushing) return;
+		const raw = clear ? '' : textInput.trim();
+		if (!clear) {
+			if (!raw) {
+				textError = 'Enter a value first.';
+				return;
+			}
+			if (isMapboxToken && !isValidMapboxToken(raw)) {
+				textError = 'Enter a Mapbox public token starting with pk.';
+				return;
+			}
+		}
+		textError = '';
+		if (isSecret) {
+			batchPush.pushSecret(deviceId, item.key, raw, 'String');
+			textInput = '';
+		} else {
+			if (raw === String(currentValue ?? '')) return;
+			pushValue(raw);
+		}
 	}
 
 	function pushValue(newValue: unknown) {
@@ -1195,6 +1250,135 @@
 					</div>
 				{/if}
 			</div>
+		</div>
+	{:else if item.widget === 'text'}
+		<!-- ── Text Input Row ─────────────────────────────────────────── -->
+		<div class="flex w-full flex-col gap-3 px-4 py-4">
+			<div class="min-w-0 flex-1">
+				<div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+					<span class="text-[0.8125rem] font-medium text-[var(--sl-text-1)]">{displayTitle}</span
+					>{@render detailsBtn()}
+					{#if isSecret}
+						{#if isSecretConfigured}
+							<span
+								class="bright-badge rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[0.6rem] font-semibold tracking-wider text-emerald-700 uppercase dark:text-emerald-400"
+								>Configured</span
+							>
+						{:else}
+							<span
+								class="rounded-md bg-[var(--sl-bg-subtle)] px-1.5 py-0.5 text-[0.6rem] font-semibold tracking-wider text-[var(--sl-text-3)] uppercase"
+								>Not set</span
+							>
+						{/if}
+					{/if}
+					{#if isPushing}
+						<span class="loading loading-xs loading-spinner text-primary"></span>
+					{:else if pushState === 'success'}
+						<svg
+							xmlns="http://www.w3.org/2000/svg"
+							width="12"
+							height="12"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2.5"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							class="text-emerald-600 dark:text-emerald-400"
+							><path d="M20 6 9 17l-5-5" /></svg
+						>
+					{:else if pushState === 'error'}
+						<span
+							class="rounded-full bg-red-500/15 px-1.5 py-0.5 text-[0.625rem] leading-none font-semibold text-red-700 dark:text-red-400"
+							>Save failed</span
+						>
+					{:else if hasDrift}
+						<Tooltip
+							text="This setting's value was changed directly on the device since the last sync."
+						>
+							<span
+								class="bright-badge rounded-md bg-cyan-500/15 px-1.5 py-0.5 text-[0.6rem] font-semibold tracking-wider text-cyan-700 uppercase dark:text-cyan-400"
+								>Changed on device</span
+							>
+						</Tooltip>
+					{/if}
+					{#if isAdvanced}
+						<Tooltip text={advancedTooltip}>
+							<span
+								class="bright-badge rounded-md bg-primary/15 px-1.5 py-0.5 text-[0.6rem] font-semibold tracking-wider text-primary uppercase"
+								>Advanced</span
+							>
+						</Tooltip>
+					{/if}
+					{#if needsOffroad && !ruleContext.isOffroad}
+						<Tooltip text="Requires Always Offroad or the car powered off.">
+							<span
+								class="bright-badge rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[0.6rem] font-semibold tracking-wider text-amber-700 uppercase dark:text-amber-400"
+								>Offroad</span
+							>
+						</Tooltip>
+					{/if}
+					{#if isDeviceOnly}
+						<Tooltip text="This setting can only be changed on the device.">
+							<span
+								class="bright-badge rounded-md bg-blue-500/15 px-1.5 py-0.5 text-[0.6rem] font-semibold tracking-wider text-blue-700 uppercase dark:text-blue-400"
+								>Device only</span
+							>
+						</Tooltip>
+					{:else if disabledReasons.length > 0}
+						<Tooltip text={disabledReasons.join('. ')}>
+							<span
+								class="bright-badge rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[0.6rem] font-semibold tracking-wider text-amber-700 uppercase dark:text-amber-400"
+								>Unavailable</span
+							>
+						</Tooltip>
+					{/if}
+				</div>
+				{#if item.description}
+					<p class="mt-0.5 text-[0.75rem] leading-snug font-[450] text-[var(--sl-text-3)]">
+						{@html sanitizeDescription(item.description)}
+					</p>
+				{/if}
+			</div>
+			<form
+				class="flex flex-col gap-2 sm:flex-row sm:items-center"
+				onsubmit={(e) => {
+					e.preventDefault();
+					submitText();
+				}}
+			>
+				<input
+					type={isSecret ? 'password' : 'text'}
+					bind:value={textInput}
+					onfocus={() => (textFocused = true)}
+					onblur={() => (textFocused = false)}
+					placeholder={textPlaceholder}
+					disabled={!enabled || !isDeviceOnline || isPushing}
+					autocomplete={isSecret ? 'new-password' : 'off'}
+					autocapitalize="off"
+					spellcheck="false"
+					aria-label={displayTitle}
+					class="min-w-0 flex-1 rounded-lg border border-[var(--sl-border)] bg-[var(--sl-bg-input)] px-3 py-2 text-[0.8125rem] text-[var(--sl-text-1)] placeholder:text-[var(--sl-text-3)] focus:border-primary focus:outline-none disabled:cursor-not-allowed"
+				/>
+				<button
+					type="submit"
+					disabled={textSaveDisabled}
+					class="rounded-lg bg-primary px-3 py-2 text-[0.8125rem] font-medium text-white transition-all duration-100 hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+					>{isSecret && isSecretConfigured ? 'Replace' : 'Save'}</button
+				>
+				{#if isSecret && isSecretConfigured}
+					<button
+						type="button"
+						disabled={!enabled || !isDeviceOnline || isPushing}
+						onclick={() => submitText(true)}
+						class="rounded-lg border border-[var(--sl-border)] px-3 py-2 text-[0.8125rem] font-medium text-[var(--sl-text-2)] transition-all duration-100 hover:bg-[var(--sl-bg-elevated)] hover:text-[var(--sl-text-1)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+						>Remove</button
+					>
+				{/if}
+			</form>
+			{#if textError}
+				<p class="text-[0.75rem] text-red-600 dark:text-red-400">{textError}</p>
+			{/if}
 		</div>
 	{:else if item.widget === 'info'}
 		<!-- ── Info Row (inline right-aligned value) ───────────────────── -->

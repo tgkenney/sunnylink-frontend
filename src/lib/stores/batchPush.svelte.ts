@@ -8,6 +8,7 @@ import { updateCachedValue } from '$lib/stores/valuesCache';
 import { pushStateStore } from '$lib/stores/pushState.svelte';
 import { driftStore } from '$lib/stores/driftStore.svelte';
 import { schemaState } from '$lib/stores/schema.svelte';
+import { SECRET_SET_MARKER } from '$lib/utils/secret';
 import { toast } from 'svelte-sonner';
 
 const DEBOUNCE_MS = 4_000;
@@ -193,6 +194,71 @@ class BatchPushStore {
 			return v;
 		}
 		return String(v);
+	}
+
+	/** Push a write-only secret param (e.g. a Mapbox token) immediately.
+	 *  The raw value is only used for this request; it is never put in the
+	 *  queue, localStorage/values cache, drift baseline, or offline pending
+	 *  changes. The device returns SECRET_SET_MARKER on later reads. */
+	pushSecret(deviceId: string, key: string, value: string, paramType = 'String'): void {
+		if (!deviceState.deviceValues[deviceId]) {
+			deviceState.deviceValues[deviceId] = {};
+		}
+		const values = deviceState.deviceValues[deviceId];
+		const previousMasked = typeof values[key] === 'string' ? values[key] : '';
+		const masked = value.length > 0 ? SECRET_SET_MARKER : '';
+		const gitCommit = (values['GitCommit'] as string) || '';
+		const baseline = driftStore.getBaseline(deviceId);
+
+		const updateMasked = (next: string) => {
+			values[key] = next;
+			if (gitCommit) updateCachedValue(deviceId, gitCommit, key, next);
+			if (Object.keys(baseline).length > 0) {
+				driftStore.updateBaseline(deviceId, { ...driftStore.getBaseline(deviceId), [key]: next });
+			}
+		};
+
+		// Drop any queued plaintext edit for this key before pushing the secret.
+		this.cancel(deviceId, key);
+		this.setKeyState(deviceId, key, 'syncing');
+		pushStateStore.startPush(deviceId, key);
+
+		const fail = (message: string) => {
+			updateMasked(previousMasked);
+			this.setKeyState(deviceId, key, 'failed');
+			pushStateStore.endPush(deviceId, key);
+			toast.error(message);
+		};
+
+		const encoded = encodeParamValue({ key, value, type: paramType });
+		if (encoded === null) {
+			fail(`Failed to encode value for ${key}`);
+			return;
+		}
+
+		const tokenPromise = logtoClient ? logtoClient.getIdToken() : Promise.resolve(undefined);
+		tokenPromise
+			.then((token) => {
+				if (!token) {
+					fail('Session expired. Please sign in again.');
+					return;
+				}
+				// Like the normal batch flush, the v0 POST response is slow, so confirm
+				// optimistically and roll back only on a definite failure.
+				setDeviceParams(deviceId, [{ key, value: encoded }], token, 30_000).catch((err) => {
+					if (err instanceof DeviceRejectionError) {
+						fail(`Device rejected: ${err.message}`);
+					} else if ((err as { name?: string })?.name === 'TypeError') {
+						fail('No network connection. Please check your internet and try again.');
+					}
+				});
+				updateMasked(masked);
+				this.setKeyState(deviceId, key, 'confirmed');
+				pushStateStore.endPush(deviceId, key);
+				driftStore.resolveKeys(deviceId, [key]);
+				setTimeout(() => this.clearKeyState(deviceId, key, 'confirmed'), CONFIRMED_CLEAR_MS);
+			})
+			.catch(() => fail('Failed to update secret.'));
 	}
 
 	/** Immediately flush all pending changes for a device.

@@ -8,6 +8,7 @@
  */
 
 import type { SchemaItem, SchemaOption, SettingsSchema } from '$lib/types/schema';
+import { isSecretSet } from '$lib/utils/secret';
 
 export interface KeyPath {
 	panelId: string;
@@ -143,6 +144,7 @@ function truncate(s: string): string {
  */
 export function formatSchemaValue(item: SchemaItem | undefined, value: unknown): string {
 	if (value === undefined || value === null || value === '') return '—';
+	if (item?.secret) return isSecretSet(value) ? 'Configured' : 'Not set';
 	if (item?.widget === 'toggle') {
 		return value === true || value === 1 || value === '1' ? 'On' : 'Off';
 	}

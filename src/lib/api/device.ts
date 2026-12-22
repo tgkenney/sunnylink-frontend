@@ -24,6 +24,8 @@ function inferTypeFromWidget(widget?: string): ParamType | undefined {
 		case 'option':
 		case 'multiple_button':
 			return 'Int';
+		case 'text':
+			return 'String';
 		default:
 			return undefined;
 	}

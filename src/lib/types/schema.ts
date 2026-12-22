@@ -81,7 +81,7 @@ export interface Capabilities {
 	hyundai_alpha_long_available?: boolean;
 }
 
-export type WidgetType = 'toggle' | 'option' | 'multiple_button' | 'button' | 'info';
+export type WidgetType = 'toggle' | 'option' | 'multiple_button' | 'button' | 'info' | 'text';
 
 export interface SchemaOption {
 	value: number | string;
@@ -92,6 +92,10 @@ export interface SchemaOption {
 export interface SchemaItem {
 	key: string;
 	widget: WidgetType;
+	/** For `text` widgets: write-only secret (the device returns a set marker, never the value). */
+	secret?: boolean;
+	/** Placeholder text for `text` widgets. */
+	placeholder?: string;
 	title?: string;
 	description?: string;
 	/** Extended help shown in a modal when the user taps the info ("i") button.
