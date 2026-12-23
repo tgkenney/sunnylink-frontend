@@ -1882,6 +1882,44 @@ export const SETTINGS_DEFINITIONS: SettingDefinition[] = [
 		hidden: true
 	},
 	{
+		key: 'OsmAreaMode',
+		label: 'Map Area Mode',
+		description: 'Download by country or around the car',
+		category: 'other',
+		hidden: true
+	},
+	{
+		key: 'OsmRadiusKm',
+		label: 'Around Me Radius',
+		description: 'Radius for Around Me map downloads in km',
+		category: 'other',
+		hidden: true
+	},
+	{
+		key: 'OsmAreaDownloading',
+		label: 'Around Me Downloading',
+		description: 'An Around Me map download is running',
+		category: 'other',
+		readonly: true,
+		hidden: true
+	},
+	{
+		key: 'MapdLastPosition',
+		label: 'Last Map Position',
+		description: 'Last GPS position used for Around Me downloads',
+		category: 'other',
+		readonly: true,
+		hidden: true
+	},
+	{
+		key: 'LastGPSPositionFused',
+		label: 'Last Fused Position',
+		description: 'Last fused GPS position',
+		category: 'other',
+		readonly: true,
+		hidden: true
+	},
+	{
 		key: 'LastSunnylinkPingTime',
 		label: 'LastSunnylinkPingTime',
 		description: 'Unknown setting from device',

@@ -6,6 +6,14 @@
 	import { setDeviceParams, checkDeviceStatus, fetchSettingsAsync } from '$lib/api/device';
 	import { logtoClient, authState } from '$lib/logto/auth.svelte';
 	import { decodeParamValue, encodeParamValue } from '$lib/utils/device';
+	import {
+		parseSavedPosition,
+		radiusKmFromStep,
+		radiusLabel,
+		radiusStepFromKm,
+		radiusSteps,
+		tilesAround
+	} from '$lib/utils/osm';
 	import ConfirmationModal from '$lib/components/ConfirmationModal.svelte';
 	import type { OSMRegion } from '$lib/types/osm';
 	import ComboBox from '$lib/components/ComboBox.svelte';
@@ -59,7 +67,13 @@
 		'OSMDownloadProgress',
 		'OsmDbUpdatesCheck',
 		'OsmDownloadedDate',
-		'OsmLocal'
+		'OsmLocal',
+		'OsmAreaMode',
+		'OsmRadiusKm',
+		'OsmAreaDownloading',
+		'MapdLastPosition',
+		'LastGPSPositionFused',
+		'IsMetric'
 	];
 
 	let countries: OSMRegion[] = $state([]);
@@ -88,7 +102,9 @@
 	// Synchronous cache hydration — mirrors Models pattern, runs before first render.
 	function hydrateOsmCache(did: string) {
 		const existing = deviceState.deviceSettings[did];
-		const hasOsmData = existing?.some((p) => p.key === 'OsmLocationName');
+		const hasOsmData = existing?.some(
+			(p) => p.key === 'OsmLocationName' || p.key === 'OsmAreaMode'
+		);
 		if (hasOsmData) return;
 		const cached = loadOsmCache(did);
 		if (cached) {
@@ -166,24 +182,79 @@
 	let osmLocalParam = $derived(
 		deviceState.selectedDeviceId ? getParamValue(deviceState.selectedDeviceId, 'OsmLocal') : null
 	);
+	let areaModeParam = $derived(
+		deviceState.selectedDeviceId ? getParamValue(deviceState.selectedDeviceId, 'OsmAreaMode') : null
+	);
+	let radiusKmParam = $derived(
+		deviceState.selectedDeviceId ? getParamValue(deviceState.selectedDeviceId, 'OsmRadiusKm') : null
+	);
+	let areaDownloadingParam = $derived(
+		deviceState.selectedDeviceId
+			? getParamValue(deviceState.selectedDeviceId, 'OsmAreaDownloading')
+			: null
+	);
+	let lastPositionParam = $derived(
+		deviceState.selectedDeviceId
+			? getParamValue(deviceState.selectedDeviceId, 'MapdLastPosition')
+			: null
+	);
+	let fusedPositionParam = $derived(
+		deviceState.selectedDeviceId
+			? getParamValue(deviceState.selectedDeviceId, 'LastGPSPositionFused')
+			: null
+	);
+	let isMetricParam = $derived(
+		deviceState.selectedDeviceId ? getParamValue(deviceState.selectedDeviceId, 'IsMetric') : null
+	);
 
-	let hasMap = $derived(!!currentCountryName);
+	let deviceAreaMode = $derived(Number(areaModeParam) === 1 ? 1 : 0);
+	let isMetric = $derived.by(() => {
+		const value = isMetricParam;
+		return value === true || value === 1 || value === '1' || value === 'true';
+	});
+	let deviceRadiusKm = $derived.by(() => {
+		const value = Number(radiusKmParam);
+		return Number.isFinite(value) && value > 0 ? value : 250;
+	});
+	let currentRadiusLabel = $derived(
+		radiusLabel(radiusStepFromKm(deviceRadiusKm, isMetric), isMetric)
+	);
+	let lastKnownPosition = $derived(
+		parseSavedPosition(lastPositionParam) ?? parseSavedPosition(fusedPositionParam)
+	);
+	let hasDownloadedDate = $derived.by(() => {
+		const ts = parseFloat(downloadedDateParam);
+		return Number.isFinite(ts) && ts > 0;
+	});
+	let hasMap = $derived(!!currentCountryName || hasDownloadedDate);
+
+	let downloadProgressData = $derived.by(() => {
+		if (!downloadProgressParam) return null;
+		try {
+			const prog =
+				typeof downloadProgressParam === 'string'
+					? JSON.parse(downloadProgressParam)
+					: downloadProgressParam;
+			if (!prog || typeof prog !== 'object') return null;
+			return {
+				total: Number(prog.total_files) || 0,
+				downloaded: Number(prog.downloaded_files) || 0
+			};
+		} catch {
+			return null;
+		}
+	});
 
 	let downloadProgress = $derived.by(() => {
-		if (downloadProgressParam) {
-			try {
-				const prog =
-					typeof downloadProgressParam === 'string'
-						? JSON.parse(downloadProgressParam)
-						: downloadProgressParam;
-				if (prog.total_files > 0 && prog.downloaded_files < prog.total_files) {
-					return `${prog.downloaded_files}/${prog.total_files}`;
-				}
-			} catch {
-				return '';
-			}
-		}
-		return '';
+		const prog = downloadProgressData;
+		return prog && prog.total > 0 && prog.downloaded < prog.total
+			? `${prog.downloaded}/${prog.total}`
+			: '';
+	});
+
+	let areaDownloading = $derived.by(() => {
+		const value = areaDownloadingParam;
+		return value === true || value === 1 || value === '1' || value === 'true';
 	});
 
 	let isDownloading = $derived.by(() => {
@@ -195,9 +266,13 @@
 			dbUpdatesCheck === 'true' ||
 			dbUpdatesCheck === 1;
 
-		const hasProgress = downloadProgress !== '' && downloadProgress !== undefined;
+		if (isCheckingUpdates || areaDownloading) return true;
 
-		return isCheckingUpdates || hasProgress;
+		// Around Me has its own running flag; don't keep treating a stale partial
+		// progress value from a stopped/failed run as an active download.
+		if (deviceAreaMode === 1) return false;
+
+		return downloadProgress !== '';
 	});
 
 	async function fetchOsmParams(deviceId: string, token: string, silent: boolean = false) {
@@ -251,7 +326,9 @@
 		) {
 			// Use silent fetch when we already have cached data to avoid spinner flash
 			const hasCachedData = untrack(() =>
-				deviceState.deviceSettings[deviceId]?.some((p: any) => p.key === 'OsmLocationName')
+				deviceState.deviceSettings[deviceId]?.some(
+					(p: any) => p.key === 'OsmLocationName' || p.key === 'OsmAreaMode'
+				)
 			);
 			osmFetchDone[deviceId] = true;
 			logtoClient.getIdToken().then((token) => {
@@ -285,6 +362,14 @@
 
 	let selectedCountry = $state<string>('');
 	let selectedState = $state<string>('');
+	let selectedAreaMode = $state<0 | 1>(0);
+	let selectedRadiusStep = $state(5);
+
+	let selectedRadiusKm = $derived(radiusKmFromStep(selectedRadiusStep, isMetric));
+	let selectedTiles = $derived.by(() => {
+		if (selectedAreaMode !== 1 || !lastKnownPosition) return null;
+		return tilesAround(lastKnownPosition.latitude, lastKnownPosition.longitude, selectedRadiusKm);
+	});
 
 	onMount(async () => {
 		await fetchCountries();
@@ -300,6 +385,23 @@
 		}
 		if (state && !untrack(() => selectedState) && !downloading) {
 			selectedState = state;
+		}
+	});
+
+	$effect(() => {
+		const mode = areaModeParam;
+		const downloading = isDownloading;
+		if (mode !== null && mode !== undefined && !downloading) {
+			selectedAreaMode = Number(mode) === 1 ? 1 : 0;
+		}
+	});
+
+	$effect(() => {
+		const km = radiusKmParam;
+		const metric = isMetric;
+		const downloading = isDownloading;
+		if (km !== null && km !== undefined && !downloading) {
+			selectedRadiusStep = radiusStepFromKm(Number(km), metric);
 		}
 	});
 
@@ -360,31 +462,59 @@
 		}
 	}
 
+	function encodedParam(
+		key: string,
+		value: string | number | boolean,
+		type: 'String' | 'Bool' | 'Int'
+	) {
+		const encoded = encodeParamValue({ key, value, type });
+		if (encoded === null) throw new Error(`Failed to encode ${key}`);
+		return { key, value: encoded, is_compressed: false };
+	}
+
 	async function handleSaveAndDownload() {
 		if (!deviceState.selectedDeviceId || !logtoClient) return;
+		if (selectedAreaMode === 1 && !lastKnownPosition) {
+			toast.error('No GPS position yet. Drive once with GPS first.');
+			return;
+		}
 		const token = await logtoClient.getIdToken();
 		if (!token) return;
 
 		localDownloadingOverride = true;
 
 		try {
-			const countryObj = countries.find((c) => c.ref === selectedCountry);
-			const stateObj = states.find((s) => s.ref === selectedState);
+			let paramsToSet;
 
-			const paramsToSet = [
-				{ key: 'OsmLocationName', value: selectedCountry },
-				{ key: 'OsmLocationTitle', value: countryObj?.display_name || selectedCountry },
-				{ key: 'OsmLocal', value: '1' },
-				{ key: 'OsmDbUpdatesCheck', value: '1' }
-			];
-
-			if (selectedCountry === 'US' && stateObj) {
-				paramsToSet.push(
-					{ key: 'OsmStateName', value: selectedState },
-					{ key: 'OsmStateTitle', value: stateObj.display_name }
-				);
+			if (selectedAreaMode === 1) {
+				paramsToSet = [
+					encodedParam('OsmAreaMode', 1, 'Int'),
+					encodedParam('OsmRadiusKm', selectedRadiusKm, 'Int'),
+					encodedParam('OsmDbUpdatesCheck', true, 'Bool')
+				];
 			} else {
-				paramsToSet.push({ key: 'OsmStateName', value: '' }, { key: 'OsmStateTitle', value: '' });
+				const countryObj = countries.find((c) => c.ref === selectedCountry);
+				const stateObj = states.find((s) => s.ref === selectedState);
+
+				paramsToSet = [
+					encodedParam('OsmAreaMode', 0, 'Int'),
+					encodedParam('OsmLocationName', selectedCountry, 'String'),
+					encodedParam('OsmLocationTitle', countryObj?.display_name || selectedCountry, 'String'),
+					encodedParam('OsmLocal', true, 'Bool'),
+					encodedParam('OsmDbUpdatesCheck', true, 'Bool')
+				];
+
+				if (selectedCountry === 'US' && stateObj) {
+					paramsToSet.push(
+						encodedParam('OsmStateName', selectedState, 'String'),
+						encodedParam('OsmStateTitle', stateObj.display_name, 'String')
+					);
+				} else {
+					paramsToSet.push(
+						encodedParam('OsmStateName', '', 'String'),
+						encodedParam('OsmStateTitle', '', 'String')
+					);
+				}
 			}
 
 			await setDeviceParams(deviceState.selectedDeviceId, paramsToSet, token);
@@ -407,7 +537,7 @@
 		try {
 			await setDeviceParams(
 				deviceState.selectedDeviceId,
-				[{ key: 'OsmDbUpdatesCheck', value: '1' }],
+				[encodedParam('OsmDbUpdatesCheck', true, 'Bool')],
 				token
 			);
 			toast.success('Update initiated on device');
@@ -575,7 +705,9 @@
 					<div class="px-4 py-3.5">
 						<div class="flex items-center justify-between">
 							<div>
-								{#if isDownloading && !currentCountryTitle}
+								{#if deviceAreaMode === 1}
+									<p class="text-[0.8125rem] font-medium text-[var(--sl-text-1)]">Around Me</p>
+								{:else if isDownloading && !currentCountryTitle}
 									<p class="text-[0.8125rem] font-medium text-[var(--sl-text-1)]">
 										Downloading map...
 									</p>
@@ -593,7 +725,9 @@
 									</p>
 								{:else}
 									<p class="mt-0.5 text-[0.75rem] font-[450] text-[var(--sl-text-3)]">
-										Updated {formatTimeAgo(downloadedDateParam)}
+										{deviceAreaMode === 1
+											? `Within ${currentRadiusLabel} of last GPS position · `
+											: ''}Updated {formatTimeAgo(downloadedDateParam)}
 									</p>
 								{/if}
 							</div>
@@ -635,47 +769,138 @@
 			<div class="mt-12 px-4">
 				<p class="text-[0.9375rem] font-medium text-[var(--sl-text-1)]">Download Map</p>
 				<p class="mt-2 text-[0.8125rem] font-[450] text-[var(--sl-text-2)]">
-					Select a region to download for offline use
+					Choose a region or download maps around your last GPS position
 				</p>
 			</div>
 
 			<div class="mt-3 rounded-xl border border-[var(--sl-border)] bg-[var(--sl-bg-surface)]">
 				<div class="space-y-4 px-4 py-4">
-					<ComboBox
-						label="Country"
-						placeholder="Select a country"
-						options={countries.map((c) => ({ value: c.ref, label: c.display_name }))}
-						bind:value={selectedCountry}
-						disabled={isDownloading || loadingRegions}
-					/>
+					<div class="flex items-center justify-between gap-4">
+						<div>
+							<p class="text-[0.8125rem] font-medium text-[var(--sl-text-1)]">Map Area</p>
+							<p class="mt-0.5 text-[0.75rem] font-[450] text-[var(--sl-text-3)]">
+								{selectedAreaMode === 1
+									? 'Download only the maps near where the car last had GPS.'
+									: 'Download a whole country or a single US state.'}
+							</p>
+						</div>
+						<div class="flex shrink-0 rounded-lg bg-[var(--sl-bg-subtle)] p-1">
+							<button
+								type="button"
+								class={[
+									'rounded-md px-2.5 py-1 text-xs font-medium transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary focus-visible:outline-solid active:scale-[0.97] disabled:opacity-40 disabled:active:scale-100',
+									selectedAreaMode === 0
+										? 'bg-[var(--sl-bg-surface)] text-primary shadow-sm'
+										: 'text-[var(--sl-text-3)] hover:text-[var(--sl-text-2)]'
+								]}
+								aria-pressed={selectedAreaMode === 0}
+								disabled={isDownloading}
+								onclick={() => (selectedAreaMode = 0)}
+							>
+								Country
+							</button>
+							<button
+								type="button"
+								class={[
+									'rounded-md px-2.5 py-1 text-xs font-medium transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary focus-visible:outline-solid active:scale-[0.97] disabled:opacity-40 disabled:active:scale-100',
+									selectedAreaMode === 1
+										? 'bg-[var(--sl-bg-surface)] text-primary shadow-sm'
+										: 'text-[var(--sl-text-3)] hover:text-[var(--sl-text-2)]'
+								]}
+								aria-pressed={selectedAreaMode === 1}
+								disabled={isDownloading}
+								onclick={() => (selectedAreaMode = 1)}
+							>
+								Around Me
+							</button>
+						</div>
+					</div>
 
-					{#if selectedCountry === 'US'}
+					{#if selectedAreaMode === 1}
+						<div>
+							<div class="flex items-center justify-between">
+								<label for="osm-radius" class="text-[0.8125rem] font-medium text-[var(--sl-text-1)]"
+									>Radius</label
+								>
+								<span class="text-[0.8125rem] font-medium text-[var(--sl-text-1)] tabular-nums"
+									>{radiusLabel(selectedRadiusStep, isMetric)}</span
+								>
+							</div>
+							<input
+								id="osm-radius"
+								type="range"
+								min="1"
+								max={radiusSteps(isMetric)}
+								step="1"
+								value={selectedRadiusStep}
+								class="range mt-2 w-full range-primary range-sm"
+								disabled={isDownloading}
+								oninput={(e) => {
+									selectedRadiusStep = Number((e.currentTarget as HTMLInputElement).value);
+								}}
+							/>
+							<p class="mt-1 text-[0.75rem] font-[450] text-[var(--sl-text-3)]">
+								Maps are stored in squares of about {isMetric ? '200 km' : '125 miles'}, so the area
+								downloaded is a bit larger than this distance.
+							</p>
+							{#if lastKnownPosition}
+								<p class="mt-2 text-[0.75rem] font-[450] text-[var(--sl-text-2)]">
+									Centered at {lastKnownPosition.latitude.toFixed(4)}, {lastKnownPosition.longitude.toFixed(
+										4
+									)}
+									{#if selectedTiles}
+										· {selectedTiles.length} map
+										{selectedTiles.length === 1 ? 'tile' : 'tiles'}
+									{/if}
+								</p>
+							{:else}
+								<p class="mt-2 text-[0.75rem] font-[450] text-amber-600 dark:text-amber-400">
+									No GPS position yet. Drive once with GPS first.
+								</p>
+							{/if}
+						</div>
+					{:else}
 						<ComboBox
-							label="State"
-							placeholder="Select a state"
-							options={states.map((s) => ({ value: s.ref, label: s.display_name }))}
-							bind:value={selectedState}
+							label="Country"
+							placeholder="Select a country"
+							options={countries.map((c) => ({ value: c.ref, label: c.display_name }))}
+							bind:value={selectedCountry}
 							disabled={isDownloading || loadingRegions}
 						/>
-					{/if}
 
-					{#if selectedCountry === 'US' && !selectedState}
-						<p class="text-[0.75rem] font-[450] text-[var(--sl-text-3)]">
-							State selection is required for US maps
-						</p>
+						{#if selectedCountry === 'US'}
+							<ComboBox
+								label="State"
+								placeholder="Select a state"
+								options={states.map((s) => ({ value: s.ref, label: s.display_name }))}
+								bind:value={selectedState}
+								disabled={isDownloading || loadingRegions}
+							/>
+						{/if}
+
+						{#if selectedCountry === 'US' && !selectedState}
+							<p class="text-[0.75rem] font-[450] text-[var(--sl-text-3)]">
+								State selection is required for US maps
+							</p>
+						{/if}
 					{/if}
 				</div>
 
 				<div class="border-t border-[var(--sl-border-muted)] px-4 py-3">
-					<div class="flex items-center justify-between">
+					<div class="flex items-center justify-between gap-3">
 						<p class="text-[0.75rem] font-[450] text-[var(--sl-text-3)]">
-							Map downloads can be large (up to several GB)
+							{#if selectedAreaMode === 1}
+								Old maps are replaced only after every tile arrives, and kept if the download fails.
+							{:else}
+								Map downloads can be large (up to several GB)
+							{/if}
 						</p>
 						<button
-							class="btn btn-sm btn-primary"
-							disabled={!selectedCountry ||
-								(selectedCountry === 'US' && !selectedState) ||
-								isDownloading}
+							class="btn shrink-0 btn-sm btn-primary"
+							disabled={isDownloading ||
+								(selectedAreaMode === 1
+									? !lastKnownPosition
+									: !selectedCountry || (selectedCountry === 'US' && !selectedState))}
 							onclick={handleSaveAndDownload}
 						>
 							{#if isDownloading}
